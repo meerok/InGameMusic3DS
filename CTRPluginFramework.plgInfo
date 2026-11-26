@@ -2,7 +2,7 @@ Author: Meer
 
 Version:
     Major: 1
-    Minor: 0
+    Minor: 1
     Revision: 0
 
 Targets: # 0 = works with every game
@@ -15,10 +15,10 @@ Description: |
   InGameMusic3DS by Meer plays the MP3 files on your SD card in the background
   while you play any game.
 
-  In game: hold L+R and use the D-Pad
-    Down: play / pause    Right: next    Left: previous    Up: what's playing
-    X / Y: volume up / down
-  Press SELECT for the menu: pick a song, shuffle, volume, rescan.
+  Press SELECT in game to open the music player (the game pauses):
+    A play/pause, D-Pad Left/Right skip, Up/Down volume,
+    L/R game sound, X shuffle, Y song list, B close.
+  Quick keys: hold L+R and press D-Pad Down / Right / Left.
 
 Compatibility: Any
 

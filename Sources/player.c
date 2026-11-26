@@ -13,6 +13,7 @@
  */
 #include <3ds.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +45,9 @@ static volatile int  cur = -1;
 static volatile bool playing = false;
 static volatile int  volume = 80;
 static volatile bool shuffle = false;
+static volatile int  game_vol = 30;          /* game sound while music plays, % */
+static volatile int  duck_state = 0;         /* 0 looking, 1 working, -1 not available */
+static volatile double elapsed_s = 0, duration_s = 0;
 
 static volatile int  rq_toggle, rq_next, rq_prev, rq_rescan, rq_vol, rq_settings, rq_reorder;
 static volatile int  rq_play = -1;
@@ -69,7 +73,7 @@ static u8 in[IN_SIZE];
 static int in_len, in_pos;
 static bool feof_;
 static mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
-static int pend_n, pend_off, pend_ch, frame_hz;
+static int pend_n, pend_off, pend_ch, frame_hz, frame_kbps;
 
 static int  rate = 0;                  /* rate the channels run at */
 static bool hw_on = false;
@@ -84,6 +88,7 @@ static u64  drain_at = 0;
 static bool queued = false;            /* next song is already in the ring */
 static u64  switch_at = 0;
 static int  queued_song = -1;
+static double open_dur = 0, queued_dur = 0;  /* estimated length of the opened / queued song */
 
 static void say(const char *fmt, const char *s) {
     LightLock_Lock(&notice_lock);
@@ -137,12 +142,14 @@ static void load_settings(void) {
     if (v) { int x = atoi(v + 7); if (x >= 0 && x <= 100) volume = x; }
     v = strstr(t, "shuffle=");
     if (v) shuffle = atoi(v + 8) != 0;
+    v = strstr(t, "gamevolume=");
+    if (v) { int x = atoi(v + 11); if (x >= 0 && x <= 100) game_vol = x; }
     free(t);
 }
 
 static void save_settings(void) {
-    char t[64];
-    snprintf(t, sizeof t, "volume=%d\nshuffle=%d\n", volume, shuffle ? 1 : 0);
+    char t[96];
+    snprintf(t, sizeof t, "volume=%d\nshuffle=%d\ngamevolume=%d\n", volume, shuffle ? 1 : 0, game_vol);
     write_text(SETTINGS, t);
 }
 
@@ -352,6 +359,7 @@ static bool next_frame(void) {
             pend_off = 0;
             pend_ch = info.channels;
             frame_hz = info.hz;
+            if (info.bitrate_kbps > 0 && frame_kbps == 0) frame_kbps = info.bitrate_kbps;
             return true;
         }
     }
@@ -374,10 +382,14 @@ static bool open_song(int i) {
         fpos = 10 + sz + ((h[5] & 0x10) ? 10 : 0);     /* skip the tag (and its cover art) */
     }
     mp3dec_init(&dec);
+    frame_kbps = 0;
     in_len = in_pos = 0;
     feof_ = false;
     pend_n = 0;
-    return next_frame();               /* also tells us the sample rate */
+    u64 audio_start = fpos;
+    if (!next_frame()) return false;   /* also tells us the sample rate */
+    open_dur = frame_kbps > 0 ? (double)(fsize - audio_start) * 8.0 / (frame_kbps * 1000.0) : 0;
+    return true;
 }
 
 /* index of the song `step` places away in the play order */
@@ -414,6 +426,7 @@ static void feed(void) {
                 nx = order_song(0);
             } while (!open_song(nx) && ++tries < 8);
             if (tries >= 8) { draining = true; drain_at = written; queued_song = -2; say("%s", "InGameMusic: couldn't open the next song"); continue; }
+            queued_dur = open_dur;
             if (frame_hz == rate) { queued = true; switch_at = written; queued_song = nx; }
             else { draining = true; drain_at = written; queued_song = nx; }
             continue;
@@ -463,6 +476,7 @@ static void start_song(int i, bool announce) {
     }
     if (tries >= 8 || i < 0) { playing = false; cur = -1; say("%s", "InGameMusic: couldn't open the MP3 files"); return; }
     cur = i;
+    duration_s = open_dur;
     rate = frame_hz;
     feed();
     hw_start();
@@ -472,6 +486,125 @@ static void start_song(int i, bool announce) {
 
 static void set_pos_to(int song) {
     for (int k = 0; order && k < nsongs; k++) if (order[k] == song) { qpos = k; return; }
+}
+
+
+/* ------------------------------------------------- game sound (experimental)
+ *
+ * The game mixes its audio on the DSP. Its mix settings live in two DSP
+ * shared-memory regions mapped into the game (0x1FF50000 / 0x1FF70000), and
+ * one of them is the "DSP configuration" block holding the master volume of
+ * the main mix. Its exact offset differs a little between DSP firmwares, so we
+ * look for it by its shape (fields with narrow valid ranges) and only touch it
+ * if exactly one match is found in both regions. Writing the volume and then
+ * setting its dirty bit makes the DSP apply it.
+ */
+#define DSP_REGION0 0x1FF50000u
+#define DSP_REGION1 0x1FF70000u
+#define DSP_REGION_SIZE 0x8000u
+#define DSPCFG_DIRTY_OK 0xFF01BFC0u     /* the only dirty bits this block has */
+
+static u32  duck_off = 0;
+static float game_master = 1.0f;          /* the game's own master volume */
+static float duck_applied[2] = { -1, -1 };
+static u64  duck_next_search = 0;
+static int  duck_searches = 0;
+static int  duck_rewrites = 0;
+static u64  duck_window = 0;
+
+static bool region_mapped(u32 addr, u32 size) {
+    MemInfo mi;
+    PageInfo pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) return false;
+    if (mi.state == MEMSTATE_FREE || !(mi.perm & MEMPERM_READ) || !(mi.perm & MEMPERM_WRITE)) return false;
+    return addr + size <= mi.base_addr + mi.size;
+}
+
+static inline u16 r16(u32 a) { return *(volatile u16 *)a; }
+static inline void w16(u32 a, u16 v) { *(volatile u16 *)a = v; }
+
+static float rfloat(u32 a) {
+    u32 v = (u32)r16(a) | ((u32)r16(a + 2) << 16);
+    float f;
+    memcpy(&f, &v, 4);
+    return f;
+}
+
+static void wfloat(u32 a, float f) {
+    u32 v;
+    memcpy(&v, &f, 4);
+    w16(a, (u16)v);
+    w16(a + 2, (u16)(v >> 16));
+}
+
+static bool vol_ok(float f) { return f == f && f >= 0.0f && f <= 2.0f; }
+
+static bool looks_like_dspcfg(u32 a) {
+    u32 dirty = (u32)r16(a) | ((u32)r16(a + 2) << 16);
+    if (dirty & ~DSPCFG_DIRTY_OK) return false;
+    if (!vol_ok(rfloat(a + 4)) || !vol_ok(rfloat(a + 8)) || !vol_ok(rfloat(a + 12))) return false;
+    u16 bufs = r16(a + 16), fmt = r16(a + 22), clip = r16(a + 24), hp = r16(a + 26);
+    return bufs >= 1 && bufs <= 8 && fmt <= 2 && clip <= 1 && hp <= 1;
+}
+
+static void duck_search(void) {
+    if (!region_mapped(DSP_REGION0, DSP_REGION_SIZE) || !region_mapped(DSP_REGION1, DSP_REGION_SIZE)) {
+        duck_state = -1;
+        return;
+    }
+    u32 found = 0, count = 0;
+    for (u32 off = 0; off + 196 <= DSP_REGION_SIZE; off += 2) {
+        if (looks_like_dspcfg(DSP_REGION0 + off) && looks_like_dspcfg(DSP_REGION1 + off)) {
+            found = off;
+            if (++count > 1) break;
+        }
+    }
+    if (count == 1) {
+        duck_off = found;
+        game_master = rfloat(DSP_REGION0 + found + 4);
+        if (game_master <= 0.0f) game_master = 1.0f;
+        duck_applied[0] = duck_applied[1] = -1;
+        duck_state = 1;
+    } else if (++duck_searches >= 30) {
+        duck_state = -1;                  /* the game never set up audio the way we expect */
+    }
+}
+
+static void duck_write(int r, float v) {
+    u32 a = (r ? DSP_REGION1 : DSP_REGION0) + duck_off;
+    wfloat(a + 4, v);
+    w16(a + 2, r16(a + 2) | 0x0001);      /* master_volume_dirty (bit 16) */
+    duck_applied[r] = v;
+}
+
+/* keep the game's master volume at the level we want; call often */
+static void duck_update(bool force_restore) {
+    if (duck_state == -1) return;
+    u64 now = svcGetSystemTick();
+    if (duck_state == 0) {
+        if (force_restore) return;
+        if (now >= duck_next_search) { duck_next_search = now + 2 * (u64)SYSCLOCK_ARM11; duck_search(); }
+        if (duck_state != 1) return;
+    }
+    float target = game_master;
+    if (!force_restore && playing && game_vol < 100) target = game_master * (game_vol / 100.0f);
+    for (int r = 0; r < 2; r++) {
+        u32 a = (r ? DSP_REGION1 : DSP_REGION0) + duck_off;
+        float m = rfloat(a + 4);
+        if (duck_applied[r] >= 0 && fabsf(m - duck_applied[r]) > 0.0001f) {
+            /* the game wrote its own value: remember it as the game's volume */
+            if (vol_ok(m)) game_master = m;
+            if (now - duck_window > SYSCLOCK_ARM11) { duck_window = now; duck_rewrites = 0; }
+            if (++duck_rewrites > 40) {   /* the game fights us every frame: give up cleanly */
+                duck_write(0, game_master);
+                duck_write(1, game_master);
+                duck_state = -1;
+                return;
+            }
+            duck_applied[r] = -1;
+        }
+        if (duck_applied[r] < 0 || fabsf(duck_applied[r] - target) > 0.0001f) duck_write(r, target);
+    }
 }
 
 static void player_main(void *arg) {
@@ -523,6 +656,7 @@ static void player_main(void *arg) {
                 queued = false;
                 cur = queued_song;
                 song_start = switch_at;
+                duration_s = queued_dur;
                 say("Now playing: %s", songs[cur].name);
             }
             if (draining && pl >= (double)drain_at) {
@@ -532,6 +666,7 @@ static void player_main(void *arg) {
                     hw_stop();
                     written = base = song_start = 0;
                     cur = nx;
+                    duration_s = queued_dur;
                     rate = frame_hz;
                     feed();
                     hw_start();
@@ -542,6 +677,7 @@ static void player_main(void *arg) {
                 }
             }
             if (playing) feed();
+            elapsed_s = rate ? (played() - (double)song_start) / rate : 0;
             /* if the console slept, CSND stopped on its own: pick up again */
             if (svcGetSystemTick() - last_check > SYSCLOCK_ARM11) {
                 last_check = svcGetSystemTick();
@@ -554,8 +690,12 @@ static void player_main(void *arg) {
                 }
             }
         }
-        svcSleepThread(playing ? 4 * 1000000LL : 30 * 1000000LL);
+        duck_update(false);
+        svcSleepThread(playing ? 4 * 1000000LL : 20 * 1000000LL);
     }
+    /* the game is closing: put its volume back, stop our sound, and return so
+     * mp_exit() can wait for this thread before the plugin's memory goes away */
+    duck_update(true);
     hw_stop();
     close_file();
 }
@@ -602,14 +742,20 @@ bool mp_init(void) {
 
     /* core 2 (New 3DS) or core 1 keep decoding off the game's core when possible */
     const int cores[3] = { 2, 1, -2 };
-    for (int k = 0; k < 3 && !thread; k++) thread = threadCreate(player_main, NULL, 64 * 1024, 0x19, cores[k], true);
+    for (int k = 0; k < 3 && !thread; k++) thread = threadCreate(player_main, NULL, 64 * 1024, 0x19, cores[k], false);
     if (!thread) { say("%s", "InGameMusic: couldn't start"); return false; }
     return true;
 }
 
 void mp_exit(void) {
     quit = true;
-    if (snd_ok) {                      /* make sure nothing keeps looping after the game closes */
+    if (thread) {
+        /* wait for the player thread to stop: if it were still running when
+         * the game closes, it would touch freed plugin memory and crash */
+        if (R_SUCCEEDED(threadJoin(thread, 2000000000ULL))) threadFree(thread);
+        thread = NULL;
+    }
+    if (snd_ok) {                      /* belt and braces: nothing keeps looping */
         ncsndStopSound(chL);
         ncsndStopSound(chR);
     }
@@ -640,6 +786,17 @@ void mp_set_shuffle(bool on) {
     rq_reorder = 1;                    /* the new order starts after the current song */
 }
 bool mp_shuffle(void) { return shuffle; }
+
+void mp_set_game_volume(int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    game_vol = percent;
+    rq_settings = 1;
+}
+int    mp_game_volume(void) { return game_vol; }
+int    mp_game_volume_state(void) { return duck_state; }
+double mp_elapsed(void) { return playing || cur >= 0 ? elapsed_s : 0; }
+double mp_duration(void) { return duration_s; }
 void mp_rescan(void) { rq_rescan = 1; }
 
 bool mp_take_notice(char *out, size_t n) {
